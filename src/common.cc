@@ -136,6 +136,121 @@ stim::DetectorErrorModel common::flatten(const stim::DetectorErrorModel& dem) {
   return is_flat(dem) ? dem : dem.flattened();
 }
 
+namespace common {
+
+namespace {
+
+// Checks that a csc view is well formed before any of it is read. `name` is
+// used in the messages so the caller can tell which of the two matrices is at
+// fault.
+template <typename IndexT>
+void validate_csc_view(const CscView<IndexT>& matrix, const std::string& name) {
+  if (matrix.indptr == nullptr) {
+    throw std::invalid_argument(name + ".indptr must not be null.");
+  }
+  if (matrix.indices == nullptr && matrix.num_indices > 0) {
+    throw std::invalid_argument(name + ".indices must not be null when it has " +
+                                std::to_string(matrix.num_indices) + " entries.");
+  }
+  if (matrix.indptr[0] != 0) {
+    throw std::invalid_argument(name + ".indptr must begin at 0, but begins at " +
+                                std::to_string(matrix.indptr[0]) + ".");
+  }
+  for (size_t column = 0; column < matrix.num_cols; ++column) {
+    IndexT begin = matrix.indptr[column];
+    IndexT end = matrix.indptr[column + 1];
+    if (end < begin) {
+      throw std::invalid_argument(name + ".indptr must be non-decreasing, but entry " +
+                                  std::to_string(column + 1) + " is " + std::to_string(end) +
+                                  " and entry " + std::to_string(column) + " is " +
+                                  std::to_string(begin) + ".");
+    }
+    if (static_cast<size_t>(end) > matrix.num_indices) {
+      throw std::invalid_argument(name + ".indptr entry " + std::to_string(column + 1) + " is " +
+                                  std::to_string(end) + ", which exceeds the " +
+                                  std::to_string(matrix.num_indices) + " entries in " + name +
+                                  ".indices.");
+    }
+  }
+  for (size_t i = 0; i < matrix.num_indices; ++i) {
+    IndexT row = matrix.indices[i];
+    if (row < 0 || static_cast<size_t>(row) >= matrix.num_rows) {
+      throw std::invalid_argument(name + ".indices contains row index " + std::to_string(row) +
+                                  ", which is outside the " + std::to_string(matrix.num_rows) +
+                                  " rows of " + name + ".");
+    }
+  }
+}
+
+}  // namespace
+
+template <typename HIndexT, typename LIndexT>
+stim::DetectorErrorModel dem_from_check_matrices(const CscView<HIndexT>& h,
+                                                 const CscView<LIndexT>& l, const double* priors) {
+  if (h.num_cols != l.num_cols) {
+    throw std::invalid_argument("The check matrix has " + std::to_string(h.num_cols) +
+                                " columns but the observables matrix has " +
+                                std::to_string(l.num_cols) +
+                                ". Both must have one column per error.");
+  }
+  if (priors == nullptr && h.num_cols > 0) {
+    throw std::invalid_argument("priors must not be null when there is at least one error.");
+  }
+  validate_csc_view(h, "check_matrix");
+  validate_csc_view(l, "observables_matrix");
+
+  stim::DetectorErrorModel dem;
+  std::vector<stim::DemTarget> targets;
+  for (size_t column = 0; column < h.num_cols; ++column) {
+    double probability = priors[column];
+    // Written as a negated range test so that a NaN prior is rejected too.
+    if (!(probability >= 0 && probability <= 1)) {
+      throw std::invalid_argument("priors[" + std::to_string(column) + "] is " +
+                                  std::to_string(probability) +
+                                  ", but every prior must be between 0 and 1.");
+    }
+
+    targets.clear();
+    for (HIndexT i = h.indptr[column]; i < h.indptr[column + 1]; ++i) {
+      targets.push_back(stim::DemTarget::relative_detector_id(h.indices[i]));
+    }
+    for (LIndexT i = l.indptr[column]; i < l.indptr[column + 1]; ++i) {
+      targets.push_back(stim::DemTarget::observable_id(l.indices[i]));
+    }
+    dem.append_error_instruction(probability, targets, /*tag=*/"");
+  }
+
+  // A dem takes its detector and observable counts from the largest index any
+  // instruction mentions, so a matrix whose trailing rows are all zero would
+  // otherwise produce a model claiming fewer detectors than the caller has.
+  // These two declarations pin the counts to the shapes that were passed in.
+  // Neither is an error instruction, so neither disturbs the column indexing.
+  if (h.num_rows > 0) {
+    dem.append_detector_instruction({}, stim::DemTarget::relative_detector_id(h.num_rows - 1),
+                                    /*tag=*/"");
+  }
+  if (l.num_rows > 0) {
+    dem.append_logical_observable_instruction(stim::DemTarget::observable_id(l.num_rows - 1),
+                                              /*tag=*/"");
+  }
+  return dem;
+}
+
+template stim::DetectorErrorModel dem_from_check_matrices<int32_t, int32_t>(const CscView<int32_t>&,
+                                                                            const CscView<int32_t>&,
+                                                                            const double*);
+template stim::DetectorErrorModel dem_from_check_matrices<int32_t, int64_t>(const CscView<int32_t>&,
+                                                                            const CscView<int64_t>&,
+                                                                            const double*);
+template stim::DetectorErrorModel dem_from_check_matrices<int64_t, int32_t>(const CscView<int64_t>&,
+                                                                            const CscView<int32_t>&,
+                                                                            const double*);
+template stim::DetectorErrorModel dem_from_check_matrices<int64_t, int64_t>(const CscView<int64_t>&,
+                                                                            const CscView<int64_t>&,
+                                                                            const double*);
+
+}  // namespace common
+
 stim::DetectorErrorModel common::merge_indistinguishable_errors(
     const stim::DetectorErrorModel& dem, std::vector<size_t>& error_index_map) {
   stim::DetectorErrorModel out_dem;

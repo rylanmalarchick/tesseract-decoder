@@ -78,6 +78,41 @@ bool is_flat(const stim::DetectorErrorModel& dem);
 // Flatten the DEM, skipping rebuilds if already flat.
 stim::DetectorErrorModel flatten(const stim::DetectorErrorModel& dem);
 
+// Non-owning view of the structure of a CSC (compressed sparse column) matrix,
+// such as a scipy.sparse.csc_matrix or csc_array. The row indices of column j
+// are `indices[indptr[j]]` up to (not including) `indices[indptr[j + 1]]`.
+// `IndexT` is the integer type of the source arrays, so that a view can be
+// taken without converting them; scipy uses int32 for small matrices and int64
+// for large ones.
+template <typename IndexT>
+struct CscView {
+  const IndexT* indices;
+  const IndexT* indptr;
+  size_t num_rows;
+  size_t num_cols;
+  // Length of `indices`. Used to bounds check the values read from `indptr`.
+  size_t num_indices;
+};
+
+// Makes a flattened dem from a detector check matrix `h`, a logical observable
+// matrix `l`, and one prior probability per column. Column j of `h` gives the
+// detectors flipped by error j, column j of `l` gives the observables it flips,
+// and `priors[j]` is its probability.
+//
+// Emits exactly one error instruction per column, in column order, so the index
+// of an error in the returned model is identically its column index. Columns
+// with no detectors are kept, matching what the dem input path already does
+// with a detectorless error instruction.
+//
+// Also emits a trailing detector and logical observable instruction so that the
+// model reports one detector per row of `h` and one observable per row of `l`.
+// Without them a matrix whose last rows are empty would yield a model that
+// claims fewer detectors than the caller supplied. Neither instruction is an
+// error, so neither disturbs the column indexing above.
+template <typename HIndexT, typename LIndexT>
+stim::DetectorErrorModel dem_from_check_matrices(const CscView<HIndexT>& h,
+                                                 const CscView<LIndexT>& l, const double* priors);
+
 // Makes a new (flattened) dem where identical error mechanisms have been
 // merged.
 // `error_index_map[old_error_index]` gives the corresponding merged DEM error

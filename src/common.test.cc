@@ -14,6 +14,8 @@
 
 #include "common.h"
 
+#include <limits>
+
 #include "gtest/gtest.h"
 #include "stim.h"
 
@@ -196,6 +198,203 @@ TEST(CommonTest, merge_indistinguishable_errors_two_errors) {
   auto dem4 = create_dem_with_two_errors(p1, p2);
   auto merged_dem4 = common::merge_indistinguishable_errors(dem4, error_index_map);
   ASSERT_NEAR(get_merged_probability(merged_dem4), expected_merged_p, 1e-9);
+}
+
+// Reads the detectors and observables back out of an error instruction, using
+// the same parsing the decoders use, so these tests check what the decoder
+// would see rather than the instruction's raw target list.
+common::Symptom symptom_of(const stim::DemInstruction& instruction) {
+  return common::Error(instruction).symptom;
+}
+
+TEST(common, DemFromCheckMatricesBuildsOneErrorPerColumn) {
+  // H, 3 detectors by 3 errors, columns {0}, {0, 1}, {2}.
+  const int64_t h_indptr[] = {0, 1, 3, 4};
+  const int64_t h_indices[] = {0, 0, 1, 2};
+  // L, 1 observable by 3 errors, columns {}, {0}, {0}.
+  const int64_t l_indptr[] = {0, 0, 1, 2};
+  const int64_t l_indices[] = {0, 0};
+  const double priors[] = {0.1, 0.2, 0.3};
+
+  common::CscView<int64_t> h{h_indices, h_indptr, 3, 3, 4};
+  common::CscView<int64_t> l{l_indices, l_indptr, 1, 3, 2};
+
+  stim::DetectorErrorModel dem = common::dem_from_check_matrices(h, l, priors);
+  auto flat = dem.flattened();
+
+  ASSERT_EQ(dem.count_errors(), 3);
+
+  std::vector<const stim::DemInstruction*> errors;
+  for (const stim::DemInstruction& instruction : flat.instructions) {
+    if (instruction.type == stim::DemInstructionType::DEM_ERROR) {
+      errors.push_back(&instruction);
+    }
+  }
+  ASSERT_EQ(errors.size(), 3);
+
+  EXPECT_NEAR(errors[0]->arg_data[0], 0.1, 1e-9);
+  EXPECT_EQ(symptom_of(*errors[0]).detectors, (std::vector<int>{0}));
+  EXPECT_EQ(symptom_of(*errors[0]).observables, (std::vector<int>{}));
+
+  EXPECT_NEAR(errors[1]->arg_data[0], 0.2, 1e-9);
+  EXPECT_EQ(symptom_of(*errors[1]).detectors, (std::vector<int>{0, 1}));
+  EXPECT_EQ(symptom_of(*errors[1]).observables, (std::vector<int>{0}));
+
+  EXPECT_NEAR(errors[2]->arg_data[0], 0.3, 1e-9);
+  EXPECT_EQ(symptom_of(*errors[2]).detectors, (std::vector<int>{2}));
+  EXPECT_EQ(symptom_of(*errors[2]).observables, (std::vector<int>{0}));
+}
+
+TEST(common, DemFromCheckMatricesSupportsArbitraryColumnWeight) {
+  // A single column flipping four detectors. PyMatching rejects this because
+  // blossom needs graphlike columns; Tesseract has no such constraint.
+  const int64_t h_indptr[] = {0, 4};
+  const int64_t h_indices[] = {0, 1, 2, 3};
+  const int64_t l_indptr[] = {0, 1};
+  const int64_t l_indices[] = {0};
+  const double priors[] = {0.25};
+
+  common::CscView<int64_t> h{h_indices, h_indptr, 4, 1, 4};
+  common::CscView<int64_t> l{l_indices, l_indptr, 1, 1, 1};
+
+  stim::DetectorErrorModel dem = common::dem_from_check_matrices(h, l, priors);
+  auto flat = dem.flattened();
+
+  ASSERT_EQ(dem.count_errors(), 1);
+  ASSERT_EQ(flat.instructions[0].type, stim::DemInstructionType::DEM_ERROR);
+  EXPECT_EQ(symptom_of(flat.instructions[0]).detectors, (std::vector<int>{0, 1, 2, 3}));
+}
+
+TEST(common, DemFromCheckMatricesKeepsColumnsWithNoDetectors) {
+  // Column 1 flips an observable but no detector, i.e. an undetectable error.
+  // Column 2 flips nothing at all. The dem input path keeps both, so this one
+  // must too, or the two ways of building a decoder disagree on the same input.
+  const int64_t h_indptr[] = {0, 1, 1, 1};
+  const int64_t h_indices[] = {0};
+  const int64_t l_indptr[] = {0, 0, 1, 1};
+  const int64_t l_indices[] = {0};
+  const double priors[] = {0.1, 0.2, 0.3};
+
+  common::CscView<int64_t> h{h_indices, h_indptr, 1, 3, 1};
+  common::CscView<int64_t> l{l_indices, l_indptr, 1, 3, 1};
+
+  stim::DetectorErrorModel dem = common::dem_from_check_matrices(h, l, priors);
+
+  EXPECT_EQ(dem.count_errors(), 3);
+
+  auto flat = dem.flattened();
+  std::vector<const stim::DemInstruction*> errors;
+  for (const stim::DemInstruction& instruction : flat.instructions) {
+    if (instruction.type == stim::DemInstructionType::DEM_ERROR) {
+      errors.push_back(&instruction);
+    }
+  }
+  ASSERT_EQ(errors.size(), 3);
+  EXPECT_EQ(symptom_of(*errors[1]).detectors, (std::vector<int>{}));
+  EXPECT_EQ(symptom_of(*errors[1]).observables, (std::vector<int>{0}));
+  EXPECT_EQ(symptom_of(*errors[2]).detectors, (std::vector<int>{}));
+  EXPECT_EQ(symptom_of(*errors[2]).observables, (std::vector<int>{}));
+}
+
+TEST(common, DemFromCheckMatricesPinsCountsToMatrixShape) {
+  // H has 5 rows but only rows 0 and 1 are ever referenced; L has 3 rows but
+  // only row 0 is referenced. Detector and observable counts come from the
+  // matrix shape the caller supplied, not from the highest index used.
+  const int64_t h_indptr[] = {0, 1, 2};
+  const int64_t h_indices[] = {0, 1};
+  const int64_t l_indptr[] = {0, 1, 1};
+  const int64_t l_indices[] = {0};
+  const double priors[] = {0.1, 0.2};
+
+  common::CscView<int64_t> h{h_indices, h_indptr, 5, 2, 2};
+  common::CscView<int64_t> l{l_indices, l_indptr, 3, 2, 1};
+
+  stim::DetectorErrorModel dem = common::dem_from_check_matrices(h, l, priors);
+
+  EXPECT_EQ(dem.count_detectors(), 5);
+  EXPECT_EQ(dem.count_observables(), 3);
+  EXPECT_EQ(dem.count_errors(), 2);
+}
+
+TEST(common, DemFromCheckMatricesKeepsZeroProbabilityColumns) {
+  // A zero probability column is emitted as error(0), exactly as it would be
+  // in a hand written dem, and is then removed by the existing preprocessing
+  // pass with its column index mapped to size_t::max().
+  const int64_t h_indptr[] = {0, 1, 2, 3};
+  const int64_t h_indices[] = {0, 1, 2};
+  const int64_t l_indptr[] = {0, 0, 0, 0};
+  const int64_t* l_indices = nullptr;
+  const double priors[] = {0.1, 0.0, 0.3};
+
+  common::CscView<int64_t> h{h_indices, h_indptr, 3, 3, 3};
+  common::CscView<int64_t> l{l_indices, l_indptr, 1, 3, 0};
+
+  stim::DetectorErrorModel dem = common::dem_from_check_matrices(h, l, priors);
+  ASSERT_EQ(dem.count_errors(), 3);
+
+  std::vector<size_t> error_index_map;
+  stim::DetectorErrorModel cleaned = common::remove_zero_probability_errors(dem, error_index_map);
+
+  EXPECT_EQ(cleaned.count_errors(), 2);
+  ASSERT_EQ(error_index_map.size(), 3);
+  EXPECT_EQ(error_index_map[0], 0u);
+  EXPECT_EQ(error_index_map[1], std::numeric_limits<size_t>::max());
+  EXPECT_EQ(error_index_map[2], 1u);
+}
+
+TEST(common, DemFromCheckMatricesAcceptsMixedIndexWidths) {
+  // scipy hands out int32 indices for small matrices and int64 for large ones,
+  // and H and L are independent, so the two widths have to be able to differ
+  // without either being converted first.
+  const int32_t h_indptr[] = {0, 1, 3};
+  const int32_t h_indices[] = {0, 0, 1};
+  const int64_t l_indptr[] = {0, 1, 1};
+  const int64_t l_indices[] = {0};
+  const double priors[] = {0.1, 0.2};
+
+  common::CscView<int32_t> h{h_indices, h_indptr, 2, 2, 3};
+  common::CscView<int64_t> l{l_indices, l_indptr, 1, 2, 1};
+
+  stim::DetectorErrorModel dem = common::dem_from_check_matrices(h, l, priors);
+  auto flat = dem.flattened();
+
+  ASSERT_EQ(dem.count_errors(), 2);
+  ASSERT_EQ(flat.instructions[0].type, stim::DemInstructionType::DEM_ERROR);
+  EXPECT_EQ(symptom_of(flat.instructions[0]).detectors, (std::vector<int>{0}));
+  EXPECT_EQ(symptom_of(flat.instructions[0]).observables, (std::vector<int>{0}));
+  EXPECT_EQ(symptom_of(flat.instructions[1]).detectors, (std::vector<int>{0, 1}));
+}
+
+TEST(common, DemFromCheckMatricesRejectsMalformedInput) {
+  const int64_t h_indptr[] = {0, 1, 2};
+  const int64_t h_indices[] = {0, 1};
+  const int64_t l_indptr[] = {0, 1, 1};
+  const int64_t l_indices[] = {0};
+  const double priors[] = {0.1, 0.2};
+
+  common::CscView<int64_t> h{h_indices, h_indptr, 2, 2, 2};
+
+  // L has fewer columns than H. Its indptr is one shorter to match.
+  const int64_t short_l_indptr[] = {0, 1};
+  common::CscView<int64_t> short_l{l_indices, short_l_indptr, 1, 1, 1};
+  EXPECT_THROW(common::dem_from_check_matrices(h, short_l, priors), std::invalid_argument);
+
+  // indptr runs off the end of indices.
+  const int64_t overrun_indptr[] = {0, 1, 9};
+  common::CscView<int64_t> overrun_h{h_indices, overrun_indptr, 2, 2, 2};
+  common::CscView<int64_t> l{l_indices, l_indptr, 1, 2, 1};
+  EXPECT_THROW(common::dem_from_check_matrices(overrun_h, l, priors), std::invalid_argument);
+
+  // A row index outside the declared number of rows.
+  const int64_t bad_indices[] = {0, 7};
+  common::CscView<int64_t> bad_h{bad_indices, h_indptr, 2, 2, 2};
+  EXPECT_THROW(common::dem_from_check_matrices(bad_h, l, priors), std::invalid_argument);
+
+  // A prior outside [0, 1], and a NaN prior.
+  const double out_of_range_priors[] = {0.1, 1.5};
+  EXPECT_THROW(common::dem_from_check_matrices(h, l, out_of_range_priors), std::invalid_argument);
+  const double nan_priors[] = {0.1, std::numeric_limits<double>::quiet_NaN()};
+  EXPECT_THROW(common::dem_from_check_matrices(h, l, nan_priors), std::invalid_argument);
 }
 
 }  // namespace
